@@ -1,0 +1,126 @@
+name: Demonstrate PR #596 false-clean
+
+# Runs THIS project's incremental Dialyzer twice against the same intentional
+# error (lib/dialyxir_incremental_test/problematic_module.ex) with two versions
+# of dialyxir, side by side:
+#
+#   * jeremyjh/dialyxir#596 (QuotaSignal/dialyxir@master) — the incremental PR
+#     as originally proposed.
+#   * the warning_files_rec fix (Ch4s3/dialyxir@dialyzer-warning-apps-incremental).
+#
+# #596 scopes incremental warnings with filter_to_project_files/2, which compares
+# each warning's SOURCE path (e.g. lib/.../problematic_module.ex) against the
+# project's BEAM paths (_build/.../ebin/Elixir.*.beam). Those never match, so
+# every warning — including the real contract violation — is dropped and the run
+# reports a false clean (Total errors: 0). The fix uses Dialyzer's own
+# warning_files_rec, so the project error is reported correctly.
+#
+# The job SUCCEEDS when it reproduces that contrast: #596 -> 0, fix -> >=1.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contrast:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out this app
+        uses: actions/checkout@v4
+        with:
+          path: app
+
+      - name: Check out dialyxir PR #596 (unfixed)
+        uses: actions/checkout@v4
+        with:
+          repository: QuotaSignal/dialyxir
+          ref: master
+          path: dialyxir_596
+
+      - name: Check out the warning_files_rec fix branch
+        uses: actions/checkout@v4
+        with:
+          repository: Ch4s3/dialyxir
+          ref: dialyzer-warning-apps-incremental
+          path: dialyxir_fix
+
+      - name: Set up Erlang/Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "27.2"
+          elixir-version: "1.18.3"
+
+      - name: Install hex/rebar
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+
+      # The app's mix.exs uses `{:dialyxir, path: "../dialyxir"}`. From app/, that
+      # resolves to $GITHUB_WORKSPACE/dialyxir, which we point at each checkout in
+      # turn via a symlink, recompiling the path dep between runs.
+      - name: Run incremental Dialyzer with PR #596
+        working-directory: app
+        run: |
+          set -o pipefail
+          ln -sfn "$GITHUB_WORKSPACE/dialyxir_596" "$GITHUB_WORKSPACE/dialyxir"
+          mix deps.get
+          mix compile
+          mix deps.compile dialyxir --force
+          mix dialyzer --incremental --ignore-exit-status 2>&1 | tee "$GITHUB_WORKSPACE/out_596.txt"
+
+      - name: Run incremental Dialyzer with the fix
+        working-directory: app
+        run: |
+          set -o pipefail
+          ln -sfn "$GITHUB_WORKSPACE/dialyxir_fix" "$GITHUB_WORKSPACE/dialyxir"
+          mix deps.compile dialyxir --force
+          mix dialyzer --incremental --ignore-exit-status 2>&1 | tee "$GITHUB_WORKSPACE/out_fix.txt"
+
+      - name: Compare and demonstrate
+        run: |
+          total_596=$(grep -oE 'Total errors: [0-9]+' "$GITHUB_WORKSPACE/out_596.txt" | grep -oE '[0-9]+' | head -1)
+          total_fix=$(grep -oE 'Total errors: [0-9]+' "$GITHUB_WORKSPACE/out_fix.txt" | grep -oE '[0-9]+' | head -1)
+          total_596=${total_596:-unknown}
+          total_fix=${total_fix:-unknown}
+
+          caught_596="❌ NO — false clean"
+          [ "$total_596" != "0" ] && caught_596="reported $total_596"
+          caught_fix="✅ yes"
+          [ "${total_fix:-0}" -lt 1 ] 2>/dev/null && caught_fix="❌ NO"
+
+          {
+            echo "## Does incremental Dialyzer catch the intentional \`ProblematicModule\` error?"
+            echo ""
+            echo "\`lib/dialyxir_incremental_test/problematic_module.ex\` has a real contract violation on \`add_numbers/2\`."
+            echo ""
+            echo "| dialyxir version | Total errors reported | Project error caught? |"
+            echo "| --- | --- | --- |"
+            echo "| #596 (\`QuotaSignal/dialyxir@master\`) | $total_596 | $caught_596 |"
+            echo "| fix (\`warning_files_rec\`) | $total_fix | $caught_fix |"
+            echo ""
+            echo "**Root cause in #596:** \`filter_to_project_files/2\` compares each warning's *source* path"
+            echo "(\`lib/.../problematic_module.ex\`) against the project's *beam* paths"
+            echo "(\`_build/.../ebin/Elixir.*.beam\`). They never match, so every warning is dropped and the"
+            echo "run reports a false clean. The fix scopes via Dialyzer's \`warning_files_rec\` instead."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "PR #596 Total errors: $total_596"
+          echo "fix      Total errors: $total_fix"
+
+          # The fix must catch the real project error.
+          if [ "${total_fix:-0}" -lt 1 ] 2>/dev/null; then
+            echo "::error::The fix branch failed to report the ProblematicModule error (expected >= 1, got $total_fix)"
+            exit 1
+          fi
+
+          # #596 must exhibit the false clean we are demonstrating.
+          if [ "$total_596" != "0" ]; then
+            echo "::warning::PR #596 reported $total_596 errors — the false-clean behaviour this workflow demonstrates did not reproduce (has #596 changed?)"
+            exit 1
+          fi
+
+          echo "::notice::Demonstrated: PR #596 reports 0 errors (false clean) while the fix reports $total_fix."
