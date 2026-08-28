@@ -1,0 +1,121 @@
+name: Incremental Dialyzer
+
+# Demonstrates dialyxir's incremental mode with project-scoped warnings.
+#
+# This app depends on dialyxir via a `path: "../dialyxir"` dep, so CI checks out
+# BOTH repos as siblings under the workspace:
+#   $GITHUB_WORKSPACE/dialyxir_incremental_test   (this repo)
+#   $GITHUB_WORKSPACE/dialyxir                     (the fix branch)
+# and runs mix from the app directory, where `../dialyxir` resolves.
+#
+# `lib/dialyxir_incremental_test/problematic_module.ex` contains an INTENTIONAL
+# contract violation. Incremental mode analyzes the whole dependency graph but,
+# by default, reports warnings only for this project's own apps.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  incremental-dialyzer:
+    runs-on: ubuntu-latest
+    # Incremental mode requires OTP 27+.
+    env:
+      DIALYXIR_REF: dialyzer-warning-apps-incremental
+    steps:
+      - name: Check out this app
+        uses: actions/checkout@v4
+        with:
+          path: dialyxir_incremental_test
+
+      - name: Check out the dialyxir fix branch (sibling for the ../dialyxir path dep)
+        uses: actions/checkout@v4
+        with:
+          repository: Ch4s3/dialyxir
+          ref: ${{ env.DIALYXIR_REF }}
+          path: dialyxir
+
+      - name: Set up Erlang/Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "27.2"
+          elixir-version: "1.18.3"
+
+      - name: Cache deps and _build (incremental PLT lives here)
+        uses: actions/cache@v4
+        with:
+          path: |
+            dialyxir_incremental_test/deps
+            dialyxir_incremental_test/_build
+          key: mix-otp27-${{ hashFiles('dialyxir_incremental_test/mix.lock') }}-${{ env.DIALYXIR_REF }}
+          restore-keys: |
+            mix-otp27-${{ hashFiles('dialyxir_incremental_test/mix.lock') }}-
+            mix-otp27-
+
+      - name: Install and compile
+        working-directory: dialyxir_incremental_test
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+          mix deps.get
+          mix compile
+
+      - name: Incremental Dialyzer — default scope (project only)
+        working-directory: dialyxir_incremental_test
+        run: |
+          set -o pipefail
+          mix dialyzer --incremental --ignore-exit-status 2>&1 | tee dialyzer_default.txt
+          {
+            echo "## Incremental Dialyzer — default scope (project apps only)"
+            echo ""
+            echo "Warnings reported (file:line:type):"
+            echo '```'
+            grep -E '^lib/.*\.ex:[0-9]+:' dialyzer_default.txt || echo '(none)'
+            echo '```'
+            grep -E '^Total errors:' dialyzer_default.txt || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assert scoping (intentional project error present, no dependency warnings)
+        working-directory: dialyxir_incremental_test
+        run: |
+          echo "Expect the ProblematicModule contract violation to be reported..."
+          grep -qE '^lib/dialyxir_incremental_test/problematic_module\.ex:[0-9]+:invalid_contract' dialyzer_default.txt \
+            || { echo "::error::Expected ProblematicModule invalid_contract warning was not reported"; exit 1; }
+
+          echo "Expect NO dependency (e.g. phoenix) warnings in default scope..."
+          if grep -qE '^lib/phoenix/.*\.ex:[0-9]+:' dialyzer_default.txt; then
+            echo "::error::Dependency warnings leaked into the default project scope"
+            grep -E '^lib/phoenix/.*\.ex:[0-9]+:' dialyzer_default.txt | head
+            exit 1
+          fi
+          echo "OK: default scope reports the project error and nothing from dependencies."
+
+      - name: Contrast — widen scope to include a dependency (--warning-apps)
+        working-directory: dialyxir_incremental_test
+        run: |
+          set -o pipefail
+          mix dialyzer --incremental --ignore-exit-status \
+            --warning-apps dialyxir_incremental_test,phoenix 2>&1 | tee dialyzer_widened.txt
+
+          default_total=$(grep -oE 'Total errors: [0-9]+' dialyzer_default.txt | grep -oE '[0-9]+' | head -1)
+          widened_total=$(grep -oE 'Total errors: [0-9]+' dialyzer_widened.txt | grep -oE '[0-9]+' | head -1)
+          {
+            echo "## Contrast — widened scope (project + phoenix)"
+            echo ""
+            echo "| Scope | Total errors |"
+            echo "| --- | --- |"
+            echo "| default (project only) | ${default_total:-?} |"
+            echo "| \`--warning-apps ...,phoenix\` | ${widened_total:-?} |"
+            echo ""
+            echo "Same cached iPLT — only the reported set changes."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${widened_total:-0}" -le "${default_total:-0}" ]; then
+            echo "::error::Widening the scope did not surface additional dependency warnings"
+            exit 1
+          fi
+          echo "OK: widening the scope surfaces dependency warnings (${default_total} -> ${widened_total})."
